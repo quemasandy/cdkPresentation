@@ -1,3 +1,4 @@
+import * as path from 'path';
 import { Construct } from 'constructs';
 import * as cdk from 'aws-cdk-lib';
 import * as lambda from 'aws-cdk-lib/aws-lambda';
@@ -323,7 +324,7 @@ export class LambdaConstruct extends Construct {
       functionName: config.functionName,
       runtime: lambda.Runtime.NODEJS_20_X,
       handler: config.handler,
-      code: lambda.Code.fromAsset('dist'),
+      code: lambda.Code.fromAsset(path.join(__dirname, '..', '..', '..', 'dist')),
       memorySize: config.memorySize,
       timeout: cdk.Duration.seconds(config.timeout),
       architecture: lambda.Architecture.ARM_64,
