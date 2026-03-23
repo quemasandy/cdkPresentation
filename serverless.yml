@@ -1,0 +1,471 @@
+service: ecommerce-orders-api
+useDotenv: true
+
+package:
+  individually: true
+  patterns:
+    - "!./**"
+
+plugins:
+  - serverless-plugin-tracing
+  - serverless-plugin-resource-tagging
+  - serverless-iam-roles-per-function
+
+custom:
+  stage: ${opt:stage, 'dev'}
+  tableName: orders-${self:custom.stage}
+  catalogTableName: product-catalog-${self:custom.stage}
+  queueName: order-fulfillment-${self:custom.stage}
+  dlqName: order-fulfillment-dlq-${self:custom.stage}
+  topicName: order-notifications-${self:custom.stage}
+  bucketName: order-invoices-${env:AWS_ACCOUNT}-${self:custom.stage}
+
+provider:
+  name: aws
+  runtime: nodejs20.x
+  region: ${env:AWS_REGION, 'us-east-1'}
+  architecture: arm64
+  memorySize: 256
+  timeout: 15
+  logRetentionInDays: 30
+  tracing:
+    lambda: true
+    apiGateway: true
+  environment:
+    STAGE: ${self:custom.stage}
+    ORDERS_TABLE: ${self:custom.tableName}
+    CATALOG_TABLE: ${self:custom.catalogTableName}
+    FULFILLMENT_QUEUE_URL: !Ref OrderFulfillmentQueue
+    NOTIFICATION_TOPIC_ARN: !Ref OrderNotificationTopic
+    INVOICE_BUCKET: ${self:custom.bucketName}
+  stackTags:
+    Environment: ${self:custom.stage}
+    Project: ecommerce-platform
+    ManagedBy: serverless-framework
+  deploymentBucket:
+    name: ${env:AWS_BUCKET_DEPLOY, 'sls-deployments-default'}
+    serverSideEncryption: AES256
+  apiGateway:
+    minimumCompressionSize: 1024
+    shouldStartNameWithService: true
+
+functions:
+  createOrder:
+    name: ${self:service}-create-${self:custom.stage}
+    handler: dist/handlers/createOrder.handler
+    memorySize: 512
+    timeout: 10
+    package:
+      patterns:
+        - "dist/handlers/createOrder.js"
+        - "dist/shared/**"
+    events:
+      - http:
+          path: /orders
+          method: post
+          cors: true
+          authorizer:
+            type: COGNITO_USER_POOLS
+            authorizerId: !Ref ApiGatewayAuthorizer
+    iamRoleStatements:
+      - Effect: Allow
+        Action:
+          - dynamodb:PutItem
+        Resource: !GetAtt OrdersTable.Arn
+      - Effect: Allow
+        Action:
+          - dynamodb:GetItem
+        Resource: !GetAtt ProductCatalogTable.Arn
+      - Effect: Allow
+        Action:
+          - sqs:SendMessage
+        Resource: !GetAtt OrderFulfillmentQueue.Arn
+      - Effect: Allow
+        Action:
+          - sns:Publish
+        Resource: !Ref OrderNotificationTopic
+
+  getOrder:
+    name: ${self:service}-get-${self:custom.stage}
+    handler: dist/handlers/getOrder.handler
+    package:
+      patterns:
+        - "dist/handlers/getOrder.js"
+        - "dist/shared/**"
+    events:
+      - http:
+          path: /orders/{orderId}
+          method: get
+          cors: true
+          authorizer:
+            type: COGNITO_USER_POOLS
+            authorizerId: !Ref ApiGatewayAuthorizer
+          request:
+            parameters:
+              paths:
+                orderId: true
+    iamRoleStatements:
+      - Effect: Allow
+        Action:
+          - dynamodb:GetItem
+          - dynamodb:Query
+        Resource:
+          - !GetAtt OrdersTable.Arn
+          - !Sub "${OrdersTable.Arn}/index/*"
+
+  listOrders:
+    name: ${self:service}-list-${self:custom.stage}
+    handler: dist/handlers/listOrders.handler
+    package:
+      patterns:
+        - "dist/handlers/listOrders.js"
+        - "dist/shared/**"
+    events:
+      - http:
+          path: /orders
+          method: get
+          cors: true
+          authorizer:
+            type: COGNITO_USER_POOLS
+            authorizerId: !Ref ApiGatewayAuthorizer
+          request:
+            parameters:
+              querystrings:
+                status: false
+                limit: false
+                nextToken: false
+    iamRoleStatements:
+      - Effect: Allow
+        Action:
+          - dynamodb:Query
+          - dynamodb:Scan
+        Resource:
+          - !GetAtt OrdersTable.Arn
+          - !Sub "${OrdersTable.Arn}/index/StatusIndex"
+
+  processFulfillment:
+    name: ${self:service}-fulfill-${self:custom.stage}
+    handler: dist/handlers/processFulfillment.handler
+    memorySize: 1024
+    timeout: 60
+    reservedConcurrency: 10
+    package:
+      patterns:
+        - "dist/handlers/processFulfillment.js"
+        - "dist/shared/**"
+    events:
+      - sqs:
+          arn: !GetAtt OrderFulfillmentQueue.Arn
+          batchSize: 5
+          maximumBatchingWindow: 30
+          functionResponseType: ReportBatchItemFailures
+    iamRoleStatements:
+      - Effect: Allow
+        Action:
+          - dynamodb:UpdateItem
+          - dynamodb:GetItem
+        Resource: !GetAtt OrdersTable.Arn
+      - Effect: Allow
+        Action:
+          - s3:PutObject
+        Resource: !Sub "arn:aws:s3:::${self:custom.bucketName}/*"
+      - Effect: Allow
+        Action:
+          - kms:GenerateDataKey
+          - kms:Decrypt
+        Resource: !GetAtt InvoiceEncryptionKey.Arn
+      - Effect: Allow
+        Action:
+          - sns:Publish
+        Resource: !Ref OrderNotificationTopic
+
+  generateReport:
+    name: ${self:service}-report-${self:custom.stage}
+    handler: dist/handlers/generateReport.handler
+    memorySize: 2048
+    timeout: 300
+    package:
+      patterns:
+        - "dist/handlers/generateReport.js"
+        - "dist/shared/**"
+    events:
+      - schedule:
+          rate: cron(0 6 * * ? *)
+          enabled: true
+          input:
+            reportType: daily_summary
+    iamRoleStatements:
+      - Effect: Allow
+        Action:
+          - dynamodb:Query
+          - dynamodb:Scan
+        Resource:
+          - !GetAtt OrdersTable.Arn
+          - !Sub "${OrdersTable.Arn}/index/*"
+      - Effect: Allow
+        Action:
+          - s3:PutObject
+        Resource: !Sub "arn:aws:s3:::${self:custom.bucketName}/reports/*"
+      - Effect: Allow
+        Action:
+          - ses:SendEmail
+        Resource: "*"
+        Condition:
+          StringEquals:
+            ses:FromAddress: "reports@example.com"
+
+  inventorySync:
+    name: ${self:service}-inventory-${self:custom.stage}
+    handler: dist/handlers/inventorySync.handler
+    timeout: 30
+    package:
+      patterns:
+        - "dist/handlers/inventorySync.js"
+        - "dist/shared/**"
+    events:
+      - eventBridge:
+          pattern:
+            source:
+              - inventory.warehouse
+            detail-type:
+              - StockUpdated
+              - StockDepleted
+    iamRoleStatements:
+      - Effect: Allow
+        Action:
+          - dynamodb:UpdateItem
+          - dynamodb:BatchWriteItem
+        Resource: !GetAtt ProductCatalogTable.Arn
+      - Effect: Allow
+        Action:
+          - sns:Publish
+        Resource: !Ref OrderNotificationTopic
+
+resources:
+  Resources:
+    OrdersTable:
+      Type: AWS::DynamoDB::Table
+      DeletionPolicy: Retain
+      Properties:
+        TableName: ${self:custom.tableName}
+        BillingMode: PAY_PER_REQUEST
+        PointInTimeRecoverySpecification:
+          PointInTimeRecoveryEnabled: true
+        SSESpecification:
+          SSEEnabled: true
+        AttributeDefinitions:
+          - AttributeName: PK
+            AttributeType: S
+          - AttributeName: SK
+            AttributeType: S
+          - AttributeName: GSI1PK
+            AttributeType: S
+          - AttributeName: GSI1SK
+            AttributeType: S
+        KeySchema:
+          - AttributeName: PK
+            KeyType: HASH
+          - AttributeName: SK
+            KeyType: RANGE
+        GlobalSecondaryIndexes:
+          - IndexName: StatusIndex
+            KeySchema:
+              - AttributeName: GSI1PK
+                KeyType: HASH
+              - AttributeName: GSI1SK
+                KeyType: RANGE
+            Projection:
+              ProjectionType: ALL
+        StreamSpecification:
+          StreamViewType: NEW_AND_OLD_IMAGES
+
+    ProductCatalogTable:
+      Type: AWS::DynamoDB::Table
+      Properties:
+        TableName: ${self:custom.catalogTableName}
+        BillingMode: PAY_PER_REQUEST
+        AttributeDefinitions:
+          - AttributeName: productId
+            AttributeType: S
+        KeySchema:
+          - AttributeName: productId
+            KeyType: HASH
+
+    OrderFulfillmentQueue:
+      Type: AWS::SQS::Queue
+      Properties:
+        QueueName: ${self:custom.queueName}
+        VisibilityTimeout: 360
+        MessageRetentionPeriod: 1209600
+        ReceiveMessageWaitTimeSeconds: 20
+        RedrivePolicy:
+          deadLetterTargetArn: !GetAtt OrderFulfillmentDLQ.Arn
+          maxReceiveCount: 3
+        SqsManagedSseEnabled: true
+
+    OrderFulfillmentDLQ:
+      Type: AWS::SQS::Queue
+      Properties:
+        QueueName: ${self:custom.dlqName}
+        MessageRetentionPeriod: 1209600
+        SqsManagedSseEnabled: true
+
+    DLQAlarm:
+      Type: AWS::CloudWatch::Alarm
+      Properties:
+        AlarmName: ${self:service}-dlq-messages-${self:custom.stage}
+        AlarmDescription: Messages in fulfillment dead letter queue
+        Namespace: AWS/SQS
+        MetricName: ApproximateNumberOfMessagesVisible
+        Dimensions:
+          - Name: QueueName
+            Value: !GetAtt OrderFulfillmentDLQ.QueueName
+        Statistic: Sum
+        Period: 300
+        EvaluationPeriods: 1
+        Threshold: 1
+        ComparisonOperator: GreaterThanOrEqualToThreshold
+        AlarmActions:
+          - !Ref OrderNotificationTopic
+
+    OrderNotificationTopic:
+      Type: AWS::SNS::Topic
+      Properties:
+        TopicName: ${self:custom.topicName}
+        KmsMasterKeyId: alias/aws/sns
+
+    OrderNotificationEmailSubscription:
+      Type: AWS::SNS::Subscription
+      Properties:
+        Protocol: email
+        TopicArn: !Ref OrderNotificationTopic
+        Endpoint: ${env:ALERT_EMAIL, 'ops@example.com'}
+
+    InvoiceBucket:
+      Type: AWS::S3::Bucket
+      Properties:
+        BucketName: ${self:custom.bucketName}
+        BucketEncryption:
+          ServerSideEncryptionConfiguration:
+            - ServerSideEncryptionRule:
+                ServerSideEncryptionByDefault:
+                  SSEAlgorithm: aws:kms
+                  KMSMasterKeyID: !Ref InvoiceEncryptionKey
+        LifecycleConfiguration:
+          Rules:
+            - Id: ArchiveOldInvoices
+              Status: Enabled
+              Transitions:
+                - TransitionInDays: 90
+                  StorageClass: GLACIER
+              ExpirationInDays: 2555
+            - Id: CleanupIncompleteUploads
+              Status: Enabled
+              AbortIncompleteMultipartUpload:
+                DaysAfterInitiation: 1
+        PublicAccessBlockConfiguration:
+          BlockPublicAcls: true
+          BlockPublicPolicy: true
+          IgnorePublicAcls: true
+          RestrictPublicBuckets: true
+        VersioningConfiguration:
+          Status: Enabled
+
+    InvoiceEncryptionKey:
+      Type: AWS::KMS::Key
+      Properties:
+        Description: Encryption key for order invoices
+        EnableKeyRotation: true
+        KeyPolicy:
+          Version: "2012-10-17"
+          Statement:
+            - Sid: AllowRootAccountAccess
+              Effect: Allow
+              Principal:
+                AWS: !Sub "arn:aws:iam::${AWS::AccountId}:root"
+              Action: "kms:*"
+              Resource: "*"
+
+    InvoiceEncryptionKeyAlias:
+      Type: AWS::KMS::Alias
+      Properties:
+        AliasName: alias/${self:service}-invoices-${self:custom.stage}
+        TargetKeyId: !Ref InvoiceEncryptionKey
+
+    ApiGatewayAuthorizer:
+      Type: AWS::ApiGateway::Authorizer
+      Properties:
+        Name: ${self:service}-cognito-${self:custom.stage}
+        RestApiId: !Ref ApiGatewayRestApi
+        Type: COGNITO_USER_POOLS
+        IdentitySource: method.request.header.Authorization
+        ProviderARNs:
+          - ${env:COGNITO_USER_POOL_ARN}
+
+    GatewayResponseDefault4XX:
+      Type: AWS::ApiGateway::GatewayResponse
+      Properties:
+        ResponseParameters:
+          gatewayresponse.header.Access-Control-Allow-Origin: "'*'"
+          gatewayresponse.header.Access-Control-Allow-Headers: "'Content-Type,Authorization'"
+          gatewayresponse.header.Access-Control-Allow-Methods: "'GET,POST,OPTIONS'"
+        ResponseType: DEFAULT_4XX
+        RestApiId: !Ref ApiGatewayRestApi
+
+    GatewayResponseDefault5XX:
+      Type: AWS::ApiGateway::GatewayResponse
+      Properties:
+        ResponseParameters:
+          gatewayresponse.header.Access-Control-Allow-Origin: "'*'"
+          gatewayresponse.header.Access-Control-Allow-Headers: "'Content-Type,Authorization'"
+          gatewayresponse.header.Access-Control-Allow-Methods: "'GET,POST,OPTIONS'"
+        ResponseType: DEFAULT_5XX
+        RestApiId: !Ref ApiGatewayRestApi
+
+    CreateOrderLogGroup:
+      Type: AWS::Logs::LogGroup
+      Properties:
+        LogGroupName: /aws/lambda/${self:service}-create-${self:custom.stage}
+        RetentionInDays: 30
+
+    ErrorRateAlarm:
+      Type: AWS::CloudWatch::Alarm
+      Properties:
+        AlarmName: ${self:service}-error-rate-${self:custom.stage}
+        AlarmDescription: Lambda error rate exceeds 5%
+        Namespace: AWS/Lambda
+        MetricName: Errors
+        Dimensions:
+          - Name: FunctionName
+            Value: ${self:service}-create-${self:custom.stage}
+        Statistic: Sum
+        Period: 300
+        EvaluationPeriods: 3
+        Threshold: 5
+        ComparisonOperator: GreaterThanThreshold
+        TreatMissingData: notBreaching
+        AlarmActions:
+          - !Ref OrderNotificationTopic
+
+  Outputs:
+    ApiEndpoint:
+      Description: API Gateway endpoint URL
+      Value: !Sub "https://${ApiGatewayRestApi}.execute-api.${AWS::Region}.amazonaws.com/${self:custom.stage}"
+    OrdersTableArn:
+      Description: Orders DynamoDB table ARN
+      Value: !GetAtt OrdersTable.Arn
+      Export:
+        Name: ${self:service}-orders-table-arn-${self:custom.stage}
+    FulfillmentQueueUrl:
+      Description: Fulfillment SQS queue URL
+      Value: !Ref OrderFulfillmentQueue
+      Export:
+        Name: ${self:service}-queue-url-${self:custom.stage}
+    NotificationTopicArn:
+      Description: Notification SNS topic ARN
+      Value: !Ref OrderNotificationTopic
+      Export:
+        Name: ${self:service}-topic-arn-${self:custom.stage}
+    InvoiceBucketArn:
+      Description: Invoice S3 bucket ARN
+      Value: !GetAtt InvoiceBucket.Arn
